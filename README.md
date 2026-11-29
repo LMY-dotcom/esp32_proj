@@ -88,31 +88,34 @@ PC 之所以能上网，是因为浏览器已经完成过 Portal 认证。板子
 
 ### 3.1 开启 PC 移动热点
 
-Windows 设置 → 网络和 Internet → 移动热点，或直接执行：
-
 ```powershell
-# 简化起见，用 WinRT 接口开启并设置 ASCII SSID（避免 ESP32 侧编码问题）
-# 完整脚本见仓库 issues 或直接手动在设置里改：
-#   网络名称：esp32-link
-#   密码：    esp32test123
+# 开启（SSID=esp32-link，密码=esp32test123），并显示热点网关地址
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\hotspot.ps1 -Action on
+
+# 查询状态
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\hotspot.ps1 -Action status
+
+# 关闭
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\hotspot.ps1 -Action off
 ```
 
 热点开启后系统会创建虚拟网卡 `本地连接* N`，IP 固定为 **192.168.137.1**（ICS 标准网段），
-板子会拿到 `192.168.137.x`。
+板子会拿到 `192.168.137.x`。SSID 保持 ASCII，避免 ESP32 侧处理中文字符编码。
 
 ### 3.2 启动本地 HTTP 音频服务
 
-板子首选从 PC 下载 MP3 文件。在 PC 上：
+板子首选从 PC 下载 MP3 文件。mp3 放在仓库 `audio/` 目录：
 
 ```powershell
-# 把 mp3 放进 C:\pio-build-esp32\mp3\，然后
-& "C:\.platformio\penv\Scripts\python.exe" -m http.server 8000 --directory C:\pio-build-esp32\mp3
+# 默认监听 0.0.0.0:8000，服务 audio/ 目录
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\serve-audio.ps1
 ```
 
 固件默认播放 `http://192.168.137.1:8000/song{1,2,3}.mp3`。
-换成自己的音乐时，把文件放进该目录并同步修改 `src/main.cpp` 里的 `kPlaylist`。
+`audio/*.mp3` 不入库（体积大），脚本发现缺失会自动下载 3 首免版权示例曲目。
+换成自己的音乐时，把文件放进 `audio/` 并同步修改 `src/main.cpp` 里的 `kPlaylist`。
 
-> 注意：需要允许防火墙入站 TCP 8000。热点网段属于专用网络，通常首次监听时系统会弹窗询问，选「允许」即可。
+> 需要允许防火墙入站 TCP 8000。热点网段属于专用网络，通常首次监听时系统会弹窗询问，选「允许」即可。
 > 若板子连不上 8000，先关掉 Windows 防火墙做一次对照测试。
 
 ### 3.3 本地不可用时的回退
@@ -252,6 +255,8 @@ pio run -t clean
 | `[net] TLS 失败（12000 ms）` | 校园网拦截嵌入式 TLS 握手；换纯 HTTP 源（80 端口） |
 | `[net] TCP 失败 ... Host is unreachable` | 热点刚连上时 DNS/路由未就绪，等几秒会自动重试 |
 | `[audio] slow stream` / `Stream lost -> reconnect` | 直播流无固定长度且服务端 `Connection: close`，库会自动重连；用本地文件源可避免 |
+| 启动 `scripts\*.ps1` 报 `Unexpected token` / `The string is missing the terminator` | PowerShell 5.1 按 GBK 读取无 BOM 的脚本，中文注释被打乱。保存时必须带 UTF-8 BOM（本仓库脚本已带） |
+| 本地服务 `curl` 通但板子连不上 | 防火墙拦入站 8000；或热点未开导致 `192.168.137.1` 不存在。先 `hotspot.ps1 -Action status` 确认 |
 | 串口无任何输出 | 确认用的是**板上 USB 转串口**那个 USB-C 口；确认监视器波特率 115200；先关闭其它占用该 COM 口的程序 |
 | 上传失败 `Could not open COM4, the port is busy` | 串口监视器占用同一端口，先关掉再烧录 |
 | 上传握手失败 | 把 `upload_speed` 从 921600 降到 460800 或 115200 |
@@ -265,6 +270,10 @@ pio run -t clean
 esp32_proj/
 ├─ platformio.ini          # 板卡、平台、串口、构建参数、lib_deps
 ├─ src/main.cpp            # 全部逻辑（自检 + Wi-Fi + 网络预检 + 音频播放 + 呼吸灯）
+├─ audio/                  # 本地 HTTP 音频服务提供出去的 mp3（song1~3）
+├─ scripts/
+│  ├─ hotspot.ps1          # 开启/查询/关闭 PC 移动热点（板子的上网出口）
+│  └─ serve-audio.ps1      # 启动本地 HTTP 音频服务（板子首选音频源）
 ├─ README.md               # 本文件
 ├─ .gitignore
 └─ docs/

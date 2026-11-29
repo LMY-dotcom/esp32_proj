@@ -3,3 +3,7 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# 本地 HTTP 音频服务用的 mp3（体积大，不入库）
+# scripts/serve-audio.ps1 会在缺失时自动下载示例曲目
+audio/*.mp3

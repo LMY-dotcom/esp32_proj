@@ -41,7 +41,7 @@ constexpr uint8_t kVolume = 18;  // 库默认 21 级（0-21）
 #endif
 
 // 首选：PC 上起的静态 HTTP 服务（纯 HTTP，不涉及 TLS，支持 Range 与 EOF）。
-// 见 README「运行方式」；文件放在 C:\pio-build-esp32\mp3 下。
+// 见 README「运行方式」；mp3 放在仓库 audio/ 目录，用 scripts/serve-audio.ps1 启动。
 constexpr const char* kPlaylist[] = {
     "http://192.168.137.1:8000/song1.mp3",
     "http://192.168.137.1:8000/song2.mp3",

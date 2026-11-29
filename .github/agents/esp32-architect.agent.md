@@ -1,7 +1,7 @@
 ---
 name: esp32-architect
 description: "用于 ESP32 项目的需求分析、实施规划、系统架构、模块设计和技术方案评估。"
-model: ["GPT-6.1 Terra (copilot)", "Claude Sonnet 5.5 (copilot)"]
+model: ["GPT-6.1 Terra (copilot)", "Claude Sonnet 5.5 (copilot)","oaicopilot/deepseek-flash::up"]
 tools: [read, search]
 user-invocable: true
 handoffs:

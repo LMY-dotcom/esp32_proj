@@ -217,7 +217,7 @@ pio run -t upload -t monitor
 pio run -t clean
 ```
 
-> `pio` 来自 PlatformIO Core 的 penv（本机为 `C:\Users\lt\.platformio\penv\Scripts\pio.exe`）。
+> `pio` 来自 PlatformIO Core 的 penv（本机为 `C:\.platformio\penv\Scripts\pio.exe`）。
 > 若 `pio` 不在 PATH 中，直接用该全路径调用即可。
 
 ---

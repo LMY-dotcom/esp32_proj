@@ -1,6 +1,6 @@
 # esp32_proj
 
-ESP32-S3（N16R8）最小验板工程：**串口输出 `hello nuaa...` + 板上 WS2812 呼吸灯**。
+ESP32-S3（N16R8）实验工程：**连接 Wi-Fi 并用 MAX98357A 播放网络音乐**（实验任务 ①-1），板上 WS2812 呼吸灯指示状态。
 
 开发环境：**VS Code + PlatformIO IDE 扩展**（不是 Arduino IDE）。
 
@@ -10,11 +10,32 @@ ESP32-S3（N16R8）最小验板工程：**串口输出 `hello nuaa...` + 板上 
 
 | # | 功能 | 说明 |
 | - | ---- | ---- |
-| 1 | 串口问候 | 开机打印 `hello nuaa...`，之后每 2 s 重复一次（心跳） |
-| 2 | 开机自检 | 打印芯片型号、Flash、PSRAM、堆内存，用于一眼确认板型配置是否正确 |
-| 3 | 呼吸灯 | 板上 WS2812 以约 3 s 周期平滑「渐亮 → 渐灭」，带 gamma 校正 |
+| 1 | 开机自检 | 打印芯片型号、Flash、PSRAM，一眼确认板型配置是否正确 |
+| 2 | Wi-Fi 连接 | 连接 PC 的移动热点（见第 3 节「为什么不用校园网」） |
+| 3 | 网络音乐播放 | HTTP 下载 MP3 → MP3 解码 → I²S 输出到 MAX98357A 播放 |
+| 4 | 播放列表 | 本地 HTTP 文件播完自动切下一首，列表循环；本地不可用时回退到公网 HTTP 直播流 |
+| 5 | 网络预检 | 拉流前逐级打印 DNS → TCP →（TLS）耗时与结论，失败时能明确指出卡在哪一步 |
+| 6 | 呼吸灯 | 板上 WS2812 约 3 s 周期呼吸，带 gamma 校正；颜色随状态变化 |
+| 7 | 运行遥测 | 每 3 s 打印 `running/sr/bps/ch/vol/heap`，无示波器也能判断是否真在解码 |
 
-全程用 `millis()` 做非阻塞调度，后续可直接在同一 `loop()` 里追加 WiFi / 音频任务。
+### 1.1 呼吸灯状态色
+
+| 颜色 | 含义 |
+| ---- | ---- |
+| 灭 | 启动中 |
+| 蓝 | 正在连 Wi-Fi |
+| 绿 | Wi-Fi 就绪，尚未开始播放 |
+| 青 | 播放中 |
+| 红 | 出错（PSRAM/I²S/网络失败） |
+
+### 1.2 任务划分（重要）
+
+呼吸灯与音频**必须分在两个 RTOS 任务里**：
+
+- `ESP32-audioI2S` 的 `info()` 事件是**入队**的，实际派发在 `Audio::loop()` 内的 `get_info()`；
+- 一旦 `connecttohost()` 在网络不通时阻塞，`loop()` 永不执行，串口日志和呼吸灯会一起停摆。
+
+因此本工程：`ledTask`（独立呼吸）+ `audioTask`（预检/拉流/解码）+ `loop()`（仅遥测）。
 
 ---
 
@@ -23,13 +44,91 @@ ESP32-S3（N16R8）最小验板工程：**串口输出 `hello nuaa...` + 板上 
 - 核心板：**YD-ESP32-S3-classics**（ESP32-S3-WROOM-1，**16 MB Flash + 8 MB Octal PSRAM**）
 - 板载 USB 转串口：**沁恒 CH34x 系**（VID `0x1A86`，非 ESP32-S3 原生 USB）
 - 板上 WS2812：数据脚默认 **GPIO48**
+- 功放：**MAX98357A**（I²S 输入 + 3 W D 类功放），接 4 Ω/8 Ω 小喇叭
+- 麦克风：INMP441（本任务不初始化，留给后续录音任务）
+
+### 2.1 接线（与实验图 2 一致）
+
+| ESP32-S3 | MAX98357A | 说明 |
+| -------- | --------- | ---- |
+| GPIO15 | **BCLK** | 位时钟 |
+| GPIO16 | **LRC** | 左右声道时钟（WS） |
+| GPIO7 | **DIN** | 串行数据 |
+| 5V | **Vin** | 同时把 **SD** 脚短接到 Vin（选左声道，避免静音） |
+| GND | **GND** | 同时把 **GAIN** 脚短接到 GND（15 dB 增益） |
+
+喇叭接 MAX98357A 的 `+` / `-`（不要接 GND，它是桥接输出）。
+
+> **INMP441（本任务不用）**：WS=GPIO4、SCK=GPIO5、SD=GPIO6。接线图里这部分保持不动即可。
 
 > **GPIO48 与 GPIO38**：`variants/esp32s3` 的默认值是 48，本板原理图也命中 `IO48`，故默认用 48。
 > 若烧录后**串口正常但灯不亮**，把 `platformio.ini` 里的 `-DPIN_RGB=38` 取消注释即可切换（部分 v1.1 版本用 38）。
 
+### 2.2 为什么不用校园网（关键坑）
+
+`nuaawifi-2.4g` **不是**真正的开放网络，它启用了 **Portal 网页认证**（华为 ME60 网关）。未认证时板子会拿到
+一个 3185 字节的登录页而不是音频流，串口里表现为：
+
+```
+[audio] next URL: "http://211.65.106.6/a79.htm?wlanuserip=...&wlanacname=nuaa_jjl_me60_2&url=..."
+[audio] content-length: 3185
+[audio] The host has disconnected, reconnecting
+```
+
+PC 之所以能上网，是因为浏览器已经完成过 Portal 认证。板子没有浏览器，所以走不通。
+
+另外该校网络还会拦截嵌入式 TLS 握手（实测 TCP 443 可连，但握手 12 s 超时，
+`start_ssl_client: connect failed: -1`），所以 **HTTPS 音频源一律不可用**。
+
+**解决方案**：PC 开移动热点，板子连这个热点，出口由已认证的 PC 提供（ICS NAT）。
+
 ---
 
-## 3. 环境要求（重要）
+## 3. 运行方式（重要）
+
+### 3.1 开启 PC 移动热点
+
+Windows 设置 → 网络和 Internet → 移动热点，或直接执行：
+
+```powershell
+# 简化起见，用 WinRT 接口开启并设置 ASCII SSID（避免 ESP32 侧编码问题）
+# 完整脚本见仓库 issues 或直接手动在设置里改：
+#   网络名称：esp32-link
+#   密码：    esp32test123
+```
+
+热点开启后系统会创建虚拟网卡 `本地连接* N`，IP 固定为 **192.168.137.1**（ICS 标准网段），
+板子会拿到 `192.168.137.x`。
+
+### 3.2 启动本地 HTTP 音频服务
+
+板子首选从 PC 下载 MP3 文件。在 PC 上：
+
+```powershell
+# 把 mp3 放进 C:\pio-build-esp32\mp3\，然后
+& "C:\.platformio\penv\Scripts\python.exe" -m http.server 8000 --directory C:\pio-build-esp32\mp3
+```
+
+固件默认播放 `http://192.168.137.1:8000/song{1,2,3}.mp3`。
+换成自己的音乐时，把文件放进该目录并同步修改 `src/main.cpp` 里的 `kPlaylist`。
+
+> 注意：需要允许防火墙入站 TCP 8000。热点网段属于专用网络，通常首次监听时系统会弹窗询问，选「允许」即可。
+> 若板子连不上 8000，先关掉 Windows 防火墙做一次对照测试。
+
+### 3.3 本地不可用时的回退
+
+若本地服务没起，固件会回退到公网纯 HTTP 直播流（Icecast，80 端口，不涉及 TLS）：
+
+- `http://icecast.omroep.nl/radio4-bb-mp3`（古典）
+- `http://icecast.omroep.nl/radio2-bb-mp3`（流行）
+- `http://icecast.omroep.nl/3fm-bb-mp3`（流行/摇滚）
+
+直播流没有固定长度，且服务端常用 `Connection: close`，长时间播放会出现周期性
+`slow stream` / `Stream lost -> reconnect`，这是正常现象，库会自动重连。
+
+---
+
+## 4. 环境要求（重要）
 
 | 组件 | 要求 | 本机实测 |
 | ---- | ---- | -------- |
@@ -60,7 +159,7 @@ ESP32-S3（N16R8）最小验板工程：**串口输出 `hello nuaa...` + 板上 
 > 见 [docs/esp32-dev-env.md](docs/esp32-dev-env.md)。
 > 本项目仅使用 **PlatformIO + pioarduino + Arduino-ESP32** 一条链路，不需要任何额外的官方 SDK 安装。
 
-### 3.1 本机工具链复用（重要，请勿误删）
+### 4.1 本机工具链复用（重要，请勿误删）
 
 本机 GitHub 直连实测仅 **~140 KB/s**，而 pioarduino 需要下载：
 `toolchain-xtensa-esp-elf` 压缩包约 **395 MiB** + `framework-arduinoespressif32-libs` 压缩包约 **285 MiB**
@@ -88,7 +187,7 @@ ESP32-S3（N16R8）最小验板工程：**串口输出 `hello nuaa...` + 板上 
 >    后者缺少 `esp32s3/pioarduino-build.py`（PlatformIO 专用胶水脚本），会在链接前报
 >    `*** missing SConscript file ... pioarduino-build.py`。
 
-### 3.2 其他机器 / 全新环境
+### 4.2 其他机器 / 全新环境
 
 若要在一台干净机器上复现，不必折腾上述 Junction，直接 `pio run` 让它完整下载即可，
 只需注意：**首次安装 pioarduino 时 Python 依赖安装有 300 s 硬超时，大概率失败一次，重跑即可**。
@@ -96,7 +195,7 @@ ESP32-S3（N16R8）最小验板工程：**串口输出 `hello nuaa...` + 板上 
 
 ---
 
-## 4. 命令
+## 5. 命令
 
 ```powershell
 # 编译
@@ -120,40 +219,52 @@ pio run -t clean
 
 ---
 
-## 5. 验收标准
+## 6. 验收标准
 
 | # | 判据 |
 | - | ---- |
-| C1 | `pio run` 成功，无 error |
-| C2 | `pio run -t upload` 成功，板子自动复位 |
-| C3 | 115200 串口出现 `hello nuaa...`，之后每 2 s 重复 |
-| C4 | 自检行显示 `flash 16 MB (expect 16)`、`psram 8 MB (expect 8)` |
-| C5 | WS2812 以约 3 s 周期平滑亮灭，无闪烁、无跳变 |
-| C6 | 连续运行 ≥ 5 min 无复位、无 `Guru Meditation` |
+| C1 | `pio run` 成功，无 error（实测 Flash 31.5%、RAM 18.3%） |
+| C2 | `pio run -t upload` 成功，串口出现 `Hash of data verified` |
+| C3 | 自检行显示 `chip ESP32-S3 rev 2, flash 16 MB, psram 8 MB` |
+| C4 | Wi-Fi 连上热点：`IP=192.168.137.x GW=192.168.137.1` |
+| C5 | 网络预检三步全绿：`DNS 解析` → `TCP 成功` → 拉流 `connecttohost -> OK` |
+| C6 | 串口出现解码器信息：`MPEG-1 Layer III`、`SampleRate (Hz)`、`Channels: 2`、`stream ready` |
+| C7 | 每 3 s 的 `[stat]` 稳定显示 `running=1`，且 **喇叭实际出声** |
+| C8 | 一首播完后 `本曲结束，切下一首`，自动播放列表中下一首 |
+| C9 | WS2812 以约 3 s 周期平滑呼吸，颜色随状态变化（蓝→绿→青） |
+| C10 | 连续运行 ≥ 5 min 无复位、无 `Guru Meditation` |
 
 ---
 
-## 6. 排错
+## 7. 排错
 
 | 现象 | 原因 / 处理 |
 | ---- | ----------- |
-| `IncompatiblePlatform: ... >=6.1.19` | PlatformIO Core 版本过低，升级 Core 到 ≥ 6.1.19（见第 3 节） |
+| `IncompatiblePlatform: ... >=6.1.19` | PlatformIO Core 版本过低，升级 Core 到 ≥ 6.1.19（见第 4 节） |
 | `Failed to install Python dependencies into penv` | pioarduino 安装 16 个 Python 依赖时有 **300 s 硬超时**（见 `platforms/espressif32/builder/penv_setup.py` 的 `timeout=300`）；网络慢就会失败。**再跑一次 `pio run` 即可**（依赖已缓存，第二次走缓存会很快通过） |
 | `FileNotFoundError: ... 'esp-rom-elfs-*.tar.gz.tmp'` | 同类下载竞态，重跑即可 |
+| `NetworkClientSecure has no member useBuiltinCACertBundle` | 音频库 4.x 走 `ESP_ARDUINO_VERSION_MAJOR >= 4` 分支，需在 `build_flags` 里加 `-DuseBuiltinCACertBundle=setInsecure` |
+| `ld.exe: cannot open map file ... Invalid argument` | 工程路径含中文，把 `PLATFORMIO_BUILD_DIR` 指到纯 ASCII 目录 |
+| `UnicodeEncodeError: 'gbk' codec` 且 `pio` 假死 | PowerShell 直调 `pio.exe` 时进度条字符 `░` 触发 GBK 编码异常；改用 `.bat` 包装并设 `chcp 65001` + `PYTHONUTF8=1` |
 | 串口有输出、灯不亮 | WS2812 可能接 GPIO38，取消 `-DPIN_RGB=38` 注释后重新编译 |
+| 呼吸灯与串口日志一起卡住 | `connecttohost()` 阻塞在 `setup()` 里导致 `Audio::loop()` 不执行；必须把音频放进独立任务（见 1.2 节） |
+| `[audio] next URL: .../a79.htm?wlanuserip=...` | 连的是校园 Portal 网络，板子拿到的是登录页；改用 PC 移动热点（见 2.2 节） |
+| `[net] TLS 失败（12000 ms）` | 校园网拦截嵌入式 TLS 握手；换纯 HTTP 源（80 端口） |
+| `[net] TCP 失败 ... Host is unreachable` | 热点刚连上时 DNS/路由未就绪，等几秒会自动重试 |
+| `[audio] slow stream` / `Stream lost -> reconnect` | 直播流无固定长度且服务端 `Connection: close`，库会自动重连；用本地文件源可避免 |
 | 串口无任何输出 | 确认用的是**板上 USB 转串口**那个 USB-C 口；确认监视器波特率 115200；先关闭其它占用该 COM 口的程序 |
-| 上传失败 “端口被占用” | 先关掉 PlatformIO/Arduino 的串口监视器再上传 |
+| 上传失败 `Could not open COM4, the port is busy` | 串口监视器占用同一端口，先关掉再烧录 |
 | 上传握手失败 | 把 `upload_speed` 从 921600 降到 460800 或 115200 |
 | PSRAM 显示 0 | 板型配置不对；确认 `board = esp32-s3-devkitc1-n16r8` |
 
 ---
 
-## 7. 目录
+## 8. 目录
 
 ```
 esp32_proj/
-├─ platformio.ini          # 板卡、平台、串口、构建参数
-├─ src/main.cpp            # 全部逻辑（问候 + 自检 + 呼吸灯）
+├─ platformio.ini          # 板卡、平台、串口、构建参数、lib_deps
+├─ src/main.cpp            # 全部逻辑（自检 + Wi-Fi + 网络预检 + 音频播放 + 呼吸灯）
 ├─ README.md               # 本文件
 ├─ .gitignore
 └─ docs/
@@ -163,5 +274,4 @@ esp32_proj/
       └─ dev-env-layers.png  # esp32-dev-env.md 引用的层次结构图
 ```
 
-后续要做 MP3 / 网络播放，建议在 `lib_deps` 里加 `ESP32-audioI2S`，并把播放任务放进同一个 `loop()`；
-注意 I2S 引脚不要与 WS2812（GPIO48）冲突。
+后续若要加录音功能（INMP441，GPIO4/5/6），注意 I²S 与播放共用外设，需分时复用或改用双 I²S 通道。

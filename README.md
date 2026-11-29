@@ -182,8 +182,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\serve-audio.ps1
 > 1. 这两个 Junction 指向 **Arduino IDE 的安装目录**。若在 Arduino IDE 里卸载/升级 esp32 核心，
 >    Junction 会失效，`pio run` 将报找不到编译器。届时删除 Junction 让 PlatformIO 重新下载即可：
 >    ```powershell
->    Remove-Item "C:\Users\lt\.platformio\packages\toolchain-xtensa-esp-elf" -Force
->    Remove-Item "C:\Users\lt\.platformio\packages\framework-arduinoespressif32" -Force
+>    Remove-Item "C:\.platformio\packages\toolchain-xtensa-esp-elf" -Force
+>    Remove-Item "C:\.platformio\packages\framework-arduinoespressif32" -Force
 >    pio run          # 会自动重新下载（约 395 MiB + 37 MiB，速度取决于网络）
 >    ```
 > 2. `framework-arduinoespressif32-libs` **不能**用 Arduino 的 `esp32s3-libs` 替代 ——
@@ -199,6 +199,29 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\serve-audio.ps1
 ---
 
 ## 5. 命令
+
+### 5.1 本机推荐：用包装脚本
+
+工程路径含中文（`C:\Users\李明月\Desktop\esp32_proj-main`），直接 `pio run` 会在链接阶段报
+`ld.exe: cannot open map file ... Invalid argument`；而 PowerShell 直调 `pio.exe` 又会因进度条字符
+`░`(U+2591) 触发 `UnicodeEncodeError: 'gbk'` 并假死。两个包装脚本已内置这两处规避
+（`chcp 65001` + `PYTHONUTF8=1` + 把 `PLATFORMIO_BUILD_DIR` 指到纯 ASCII 目录）：
+
+```powershell
+# 编译（默认构建目录 C:\pio-build-esp32）
+scripts\build-utf8.bat
+
+# 编译 + 烧录（默认 COM4；端口不存在时 1 秒内失败退出，不会卡住）
+scripts\flash-utf8.bat COM4
+
+# 自定义构建目录（路径必须纯 ASCII）
+scripts\build-utf8.bat D:\esp32-build
+```
+
+> `flash-utf8.bat` 会先检查端口是否存在。esptool 在端口不存在时不会立即报错，而是长时间重试
+> （实测曾卡 53 分钟），因此这一步预检很关键。
+
+### 5.2 通用命令
 
 ```powershell
 # 编译
@@ -219,6 +242,7 @@ pio run -t clean
 
 > `pio` 来自 PlatformIO Core 的 penv（本机为 `C:\.platformio\penv\Scripts\pio.exe`）。
 > 若 `pio` 不在 PATH 中，直接用该全路径调用即可。
+> Windows 上 `pio device monitor` 退出用 `Ctrl+]`。
 
 ---
 
@@ -247,8 +271,9 @@ pio run -t clean
 | `Failed to install Python dependencies into penv` | pioarduino 安装 16 个 Python 依赖时有 **300 s 硬超时**（见 `platforms/espressif32/builder/penv_setup.py` 的 `timeout=300`）；网络慢就会失败。**再跑一次 `pio run` 即可**（依赖已缓存，第二次走缓存会很快通过） |
 | `FileNotFoundError: ... 'esp-rom-elfs-*.tar.gz.tmp'` | 同类下载竞态，重跑即可 |
 | `NetworkClientSecure has no member useBuiltinCACertBundle` | 音频库 4.x 走 `ESP_ARDUINO_VERSION_MAJOR >= 4` 分支，需在 `build_flags` 里加 `-DuseBuiltinCACertBundle=setInsecure` |
-| `ld.exe: cannot open map file ... Invalid argument` | 工程路径含中文，把 `PLATFORMIO_BUILD_DIR` 指到纯 ASCII 目录 |
-| `UnicodeEncodeError: 'gbk' codec` 且 `pio` 假死 | PowerShell 直调 `pio.exe` 时进度条字符 `░` 触发 GBK 编码异常；改用 `.bat` 包装并设 `chcp 65001` + `PYTHONUTF8=1` |
+| `ld.exe: cannot open map file ... Invalid argument` | 工程路径含中文，把 `PLATFORMIO_BUILD_DIR` 指到纯 ASCII 目录；或直接用 `scripts\build-utf8.bat` |
+| `UnicodeEncodeError: 'gbk' codec` 且 `pio` 假死 | PowerShell 直调 `pio.exe` 时进度条字符 `░` 触发 GBK 编码异常；改用 `.bat` 包装并设 `chcp 65001` + `PYTHONUTF8=1`（`scripts\build-utf8.bat` 已内置） |
+| 烧录时长时间无输出、最后报 `Could not open COMx` | 端口不存在或板子已从 USB 掉线，esptool 会长时间重试（实测卡 53 分钟）。用 `scripts\flash-utf8.bat`，端口缺失时 1 秒退出；先确认 `GetPortNames()` 里有该端口 |
 | 串口有输出、灯不亮 | WS2812 可能接 GPIO38，取消 `-DPIN_RGB=38` 注释后重新编译 |
 | 呼吸灯与串口日志一起卡住 | `connecttohost()` 阻塞在 `setup()` 里导致 `Audio::loop()` 不执行；必须把音频放进独立任务（见 1.2 节） |
 | `[audio] next URL: .../a79.htm?wlanuserip=...` | 连的是校园 Portal 网络，板子拿到的是登录页；改用 PC 移动热点（见 2.2 节） |
@@ -273,7 +298,9 @@ esp32_proj/
 ├─ audio/                  # 本地 HTTP 音频服务提供出去的 mp3（song1~3）
 ├─ scripts/
 │  ├─ hotspot.ps1          # 开启/查询/关闭 PC 移动热点（板子的上网出口）
-│  └─ serve-audio.ps1      # 启动本地 HTTP 音频服务（板子首选音频源）
+│  ├─ serve-audio.ps1      # 启动本地 HTTP 音频服务（板子首选音频源）
+│  ├─ build-utf8.bat       # 编译（绕开中文路径 + GBK 编码问题）
+│  └─ flash-utf8.bat       # 编译 + 烧录（带端口预检）
 ├─ README.md               # 本文件
 ├─ .gitignore
 └─ docs/

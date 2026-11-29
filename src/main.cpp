@@ -23,12 +23,39 @@
 #include <cstring>
 
 #include "Audio.h"
+#include <esp_wifi.h>
+#include <esp_wifi_ap_get_sta_list.h>
 
 // ---------------- 用户可改配置 ----------------
-// 校园网 nuaawifi-2.4g 是 Portal 网页认证（华为 ME60），板子拿不到数据只会收到登录页，
-// 所以板子走 PC 的移动热点，由 PC 提供出口与本地音频服务。
-constexpr const char* kWifiSsid = "esp32-link";      // PC 移动热点
-constexpr const char* kWifiPass = "esp32test123";    // 热点密码
+// 音源默认是 PC 上的本地 HTTP 服务，所以 PC 与板子必须处于同一网段。两种组网方式：
+//   A. PC 开移动热点（192.168.137.1），板子连 esp32-link；
+//   B. PC 与板子都连同一个校园网 SSID，板子用 PC 的校园网 IP（见 LOCAL_AUDIO_HOST）。
+// 本机 Intel AX201 驱动无法启动 SoftAP（Hosted network: No + Netwtw12 5010），
+// 校园网又在 AP 侧开了客户端隔离（板子与 PC 互不可达），所以默认改成：
+//   C. 板子自己开 SoftAP（esp32-audio），PC 连到这个热点上当音频服务器。
+//      AP 与它自己的客户端处在同一 BSS，不受客户端隔离限制，也不依赖外网。
+// AP_MODE=0 可退回「板子连外部 SSID」的 B 方案，例如手机热点：
+//   -DAP_MODE=0 -DWIFI_SSID='"esp32-link"' -DWIFI_PASS='"esp32test123"'
+//   -DLOCAL_AUDIO_HOST='"192.168.137.1"'
+#ifndef AP_MODE
+#define AP_MODE 1
+#endif
+#ifndef AP_SSID
+#define AP_SSID "esp32-audio"
+#endif
+#ifndef AP_PASS
+#define AP_PASS "esp32audio"  // WPA2 要求至少 8 位
+#endif
+#ifndef WIFI_SSID
+#define WIFI_SSID "nuaawifi-2.4g"
+#endif
+#ifndef WIFI_PASS
+#define WIFI_PASS ""
+#endif
+constexpr const char* kApSsid = AP_SSID;
+constexpr const char* kApPass = AP_PASS;
+constexpr const char* kWifiSsid = WIFI_SSID;
+constexpr const char* kWifiPass = WIFI_PASS;
 
 constexpr int kPinBclk = 15;  // -> MAX98357A BCLK
 constexpr int kPinLrc = 16;   // -> MAX98357A LRC / WS
@@ -42,19 +69,31 @@ constexpr uint8_t kVolume = 18;  // 库默认 21 级（0-21）
 
 // 首选：PC 上起的静态 HTTP 服务（纯 HTTP，不涉及 TLS，支持 Range 与 EOF）。
 // 见 README「运行方式」；mp3 放在仓库 audio/ 目录，用 scripts/serve-audio.ps1 启动。
-constexpr const char* kPlaylist[] = {
-    "http://192.168.137.1:8000/song1.mp3",
-    "http://192.168.137.1:8000/song2.mp3",
-    "http://192.168.137.1:8000/song3.mp3",
-};
+// AP 模式下 PC 的地址由板子的 DHCP 动态分配，所以这里只给初值：
+// 启动后会扫描已连接站点，用 8000 端口能连上的那个替换（见 discoverAudioHost）。
+// 非 AP 模式（AP_MODE=0）用 -DLOCAL_AUDIO_HOST='"x.x.x.x"' 指定即可。
+#ifndef LOCAL_AUDIO_HOST
+#define LOCAL_AUDIO_HOST "192.168.4.2"  // AP 模式下板子固定为 192.168.4.1
+#endif
+#ifndef LOCAL_AUDIO_PORT
+#define LOCAL_AUDIO_PORT 8000
+#endif
+constexpr uint16_t kLocalAudioPort = LOCAL_AUDIO_PORT;
+constexpr size_t kPlaylistLen = 3;
+constexpr size_t kUrlLen = 96;
+constexpr const char* kTrackPaths[kPlaylistLen] = {"/song1.mp3", "/song2.mp3", "/song3.mp3"};
+
+char g_audioHost[16] = LOCAL_AUDIO_HOST;      // 运行时确定的音频服务器地址
+char g_playlist[kPlaylistLen][kUrlLen];       // 由 g_audioHost 生成，见 rebuildPlaylist()
+
 // 备选：公网纯 HTTP 的 MP3 直播流（Icecast，80 端口，不涉及 TLS）。
 // 直播流无固定长度，且服务端常用 Connection: close，长时间播放会周期性重连。
+// AP 模式下板子通常没有外网出口，这组仅作为兜底。
 constexpr const char* kFallbackPlaylist[] = {
     "http://icecast.omroep.nl/radio4-bb-mp3",  // 古典音乐
     "http://icecast.omroep.nl/radio2-bb-mp3",  // 流行
     "http://icecast.omroep.nl/3fm-bb-mp3",     // 流行/摇滚
 };
-constexpr size_t kPlaylistLen = sizeof(kPlaylist) / sizeof(kPlaylist[0]);
 constexpr size_t kFallbackLen = sizeof(kFallbackPlaylist) / sizeof(kFallbackPlaylist[0]);
 // ---------------- 配置结束 ----------------
 
@@ -75,6 +114,24 @@ constexpr uint32_t kLocalRetryMs = 30000;  // 回退期间重试本地服务的�
 bool g_usingFallback = false;              // 当前是否在用公网直播流
 uint32_t g_lastLocalTry = 0;               // 上次尝试本地服务的时刻
 size_t g_localFailStreak = 0;              // 本地服务连续失败曲目数（用于日志诊断）
+
+// 用当前 g_audioHost 重新拼出整条播放列表
+void rebuildPlaylist() {
+  for (size_t i = 0; i < kPlaylistLen; ++i) {
+    snprintf(g_playlist[i], kUrlLen, "http://%s:%u%s", g_audioHost,
+             static_cast<unsigned>(kLocalAudioPort), kTrackPaths[i]);
+  }
+}
+
+// AP 模式下没有 STA 连接，WiFi.status() 永远是 WL_NO_SSID_AVAIL，
+// 所以「网络就绪」要按模式分开判断。
+bool netReady() {
+#if AP_MODE
+  return WiFi.getMode() == WIFI_MODE_AP || WiFi.getMode() == WIFI_MODE_APSTA;
+#else
+  return WiFi.status() == WL_CONNECTED;
+#endif
+}
 
 // 库在自己的上下文里调用本回调，所以只打印/置标志，不做耗时操作
 void onAudioInfo(Audio::msg_t m) {
@@ -207,7 +264,7 @@ bool probeLocal() {
   char host[128];
   uint16_t port = 0;
   bool ssl = false;
-  splitUrl(kPlaylist[0], host, sizeof(host), port, ssl);
+  splitUrl(g_playlist[0], host, sizeof(host), port, ssl);
 
   IPAddress ip;
   if (!WiFi.hostByName(host, ip)) return false;
@@ -218,6 +275,44 @@ bool probeLocal() {
   probe.stop();
   return fd > 0;
 }
+
+#if AP_MODE
+  // AP 模式下 PC 的 IP 由 DHCP 动态分配，但板子知道每个已连接站点的地址，
+  // 直接拿站点 IP 去试 8000 端口，连得通的就是音频服务器。
+  // 这样不用在固件里写死 PC 地址，换机器/换路由器都不必重新烧录。
+  bool discoverAudioHost(uint32_t perTryMs = 800) {
+    wifi_sta_list_t staList;
+    if (esp_wifi_ap_get_sta_list(&staList) != ESP_OK || staList.num == 0) {
+      Serial.println("[ap] 尚无客户端连接");
+      return false;
+    }
+    wifi_sta_mac_ip_list_t ipList;
+    if (esp_wifi_ap_get_sta_list_with_ip(&staList, &ipList) != ESP_OK || ipList.num == 0) {
+      Serial.println("[ap] 取不到客户端 IP（等待 DHCP/ARP）");
+      return false;
+    }
+
+    for (int i = 0; i < ipList.num; ++i) {
+      const IPAddress ip(ipList.sta[i].ip.addr);
+      NetworkClient probe;
+      probe.setConnectionTimeout(perTryMs);
+      const int fd = probe.connect(ip, kLocalAudioPort, perTryMs);
+      probe.stop();
+      Serial.printf("[ap] 探测 %s:%u -> %s\n", ip.toString().c_str(),
+                    static_cast<unsigned>(kLocalAudioPort), fd > 0 ? "OK" : "FAIL");
+      if (fd > 0) {
+        snprintf(g_audioHost, sizeof(g_audioHost), "%s", ip.toString().c_str());
+        rebuildPlaylist();
+        return true;
+    }
+  }
+    return false;
+  }
+#else
+  bool discoverAudioHost(uint32_t = 0) {
+    return probeLocal();
+  }
+#endif
 
 // 尝试播放一个 URL；返回是否成功建立流
 bool tryPlay(const char* url) {
@@ -250,7 +345,7 @@ bool startTrack(size_t idx) {
 
   if (retryLocalNow) {
     g_lastLocalTry = millis();
-    if (tryPlay(kPlaylist[g_trackIndex])) {
+    if (tryPlay(g_playlist[g_trackIndex])) {
       if (g_usingFallback) {
         Serial.println("[play] 本地 HTTP 服务已恢复，切回本地音源");
       }
@@ -259,27 +354,42 @@ bool startTrack(size_t idx) {
       return true;
     }
     ++g_localFailStreak;
-    Serial.printf("[play] 本地 HTTP 服务不可用（连续 %u 首），改用公网直播流\n",
+        Serial.printf("[play] 本地 HTTP 服务不可用（连续 %u 首）\n",
                   static_cast<unsigned>(g_localFailStreak));
+#if AP_MODE
+        // AP 模式下板子没有外网出口，公网流只会白白拖长超时，直接交给上层重试
+        return false;
+#endif
     g_usingFallback = true;
   }
 
+#if !AP_MODE
   if (tryPlay(kFallbackPlaylist[g_trackIndex % kFallbackLen])) return true;
 
   // 回退也失败：把状态复位，让下一轮重新走「本地优先」的完整判断
   g_usingFallback = false;
   g_lastLocalTry = 0;
+#endif
   return false;
 }
 
 void audioTask(void*) {
   for (;;) {
-    if (WiFi.status() != WL_CONNECTED) {
+    if (!netReady()) {
       vTaskDelay(pdMS_TO_TICKS(500));
       continue;
     }
 
     if (!g_streaming) {
+#if AP_MODE
+          // AP 模式下 PC 的地址由 DHCP 分配，每次起播前重新确认音频服务器。
+          // 找不到就等待（不退到公网，AP 模式没有外网出口）。
+          if (!discoverAudioHost()) {
+            Serial.println("[src] 未发现音频服务器，等待 PC 连入热点并在 8000 端口起服务");
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            continue;
+          }
+#endif
       if (startTrack(g_trackIndex)) {
         g_streaming = true;
       } else {
@@ -289,6 +399,7 @@ void audioTask(void*) {
       continue;
     }
 
+#if !AP_MODE
     // 回退期间主动探测本地服务：一旦 PC 端起来，立刻切回首选音源
     if (g_usingFallback && millis() - g_lastLocalTry >= kLocalRetryMs) {
       g_lastLocalTry = millis();
@@ -302,6 +413,7 @@ void audioTask(void*) {
         continue;
       }
     }
+#endif
 
     audio.loop();  // 派发 info 事件、推进 HTTP/播放列表状态机
 
@@ -359,6 +471,21 @@ void setup() {
   audio.setConnectionTimeout(6000, 12000);
 
   g_led = LedState::WifiConnecting;
+#if AP_MODE
+    // 板子自己当 AP：PC 连上来后直接同处 192.168.4.0/24，不存在客户端隔离
+    Serial.printf("[ap] 启动热点 SSID=%s PASS=%s\n", kApSsid, kApPass);
+    WiFi.mode(WIFI_AP);
+    WiFi.setSleep(false);
+    if (!WiFi.softAP(kApSsid, kApPass)) {
+      Serial.println("[fatal] SoftAP 启动失败");
+      g_led = LedState::Error;
+      return;
+    }
+    Serial.printf("[ap] 就绪 IP=%s 掩码=%s\n", WiFi.softAPIP().toString().c_str(),
+                  WiFi.softAPSubnetMask().toString().c_str());
+    Serial.printf("[ap] 请让 PC 连接 Wi-Fi「%s」，密码「%s」\n", kApSsid, kApPass);
+    g_led = LedState::Ready;
+#else
   Serial.printf("[wifi] 连接 %s ...\n", kWifiSsid);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);  // 关省电，保证持续下载不断流
@@ -380,6 +507,18 @@ void setup() {
                 WiFi.localIP().toString().c_str(), WiFi.gatewayIP().toString().c_str(),
                 WiFi.dnsIP().toString().c_str(), WiFi.RSSI());
   g_led = LedState::Ready;
+#endif
+
+    // 打印音源端点：AP 模式下 PC 的地址由 DHCP 分配，这里先试一次自动发现
+    rebuildPlaylist();
+    Serial.printf("[src] 本地优先 %s\n", g_playlist[0]);
+    if (discoverAudioHost()) {
+      Serial.printf("[src] 已选音频服务器 http://%s:%u\n", g_audioHost,
+                    static_cast<unsigned>(kLocalAudioPort));
+      Serial.printf("[src] 播放列表 %s\n", g_playlist[0]);
+    } else {
+      Serial.printf("[src] 暂未发现音频服务器，音频任务将持续重试\n");
+  }
 
   // 音频任务：预检 + 拉流 + 解码推进全在这里，阻塞也不影响呼吸灯
   xTaskCreateUniversal(audioTask, "audioTask", 24 * 1024, nullptr, 2, nullptr,
@@ -392,15 +531,32 @@ void loop() {
   const uint32_t now = millis();
   if (now - lastStatus >= 3000) {
     lastStatus = now;
-    Serial.printf("[stat] src=%s track=%u/%u running=%d sr=%u bps=%u ch=%u vol=%u heap=%u\n",
+    Serial.printf("[stat] src=%s track=%u/%u running=%d sr=%lu bps=%u ch=%u vol=%u heap=%lu\n",
                   g_usingFallback ? "fallback" : "local",
                   static_cast<unsigned>(g_trackIndex + 1),
                   static_cast<unsigned>(kPlaylistLen), audio.isRunning() ? 1 : 0,
-                  audio.getSampleRate(), audio.getBitsPerSample(), audio.getChannels(),
-                  audio.getVolume(), ESP.getFreeHeap());
+                                    static_cast<unsigned long>(audio.getSampleRate()),
+                                    static_cast<unsigned>(audio.getBitsPerSample()),
+                                    static_cast<unsigned>(audio.getChannels()),
+                                    static_cast<unsigned>(audio.getVolume()),
+                                    static_cast<unsigned long>(ESP.getFreeHeap()));
   }
 
-  // 播放过程中掉线就重连
+  // AP 模式下没有 STA 可重连，只报告客户端数量，保证状态可观测
+#if AP_MODE
+    static uint32_t lastApCheck = 0;
+    static uint8_t lastStaNum = 0xFF;
+    if (now - lastApCheck >= 5000) {
+      lastApCheck = now;
+      const uint8_t n = WiFi.softAPgetStationNum();
+      if (n != lastStaNum) {
+        lastStaNum = n;
+        Serial.printf("[ap] 已连接客户端 %u 个\n", static_cast<unsigned>(n));
+        if (n > 0 && g_led == LedState::WifiConnecting) g_led = LedState::Ready;
+    }
+    }
+#else
+    // 播放过程中掉线就重连
   static uint32_t lastWifiCheck = 0;
   static bool wifiWasDown = false;
   if (now - lastWifiCheck >= 5000) {
@@ -418,6 +574,7 @@ void loop() {
       if (g_led == LedState::WifiConnecting) g_led = LedState::Ready;
     }
   }
+#endif
 
   delay(50);
 }

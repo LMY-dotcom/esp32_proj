@@ -11,13 +11,14 @@ ESP32-S3（N16R8）实验工程：**连接 Wi-Fi 并用 MAX98357A 播放网络�
 | # | 功能 | 说明 |
 | - | ---- | ---- |
 | 1 | 开机自检 | 打印芯片型号、Flash、PSRAM，一眼确认板型配置是否正确 |
-| 2 | Wi-Fi 连接 | 连接 PC 的移动热点（见第 3 节「为什么不用校园网」） |
+| 2 | 板子自建热点 | 板子开 SoftAP（`esp32-audio`），PC 连上来当音频服务器，见第 3 节 |
 | 3 | 网络音乐播放 | HTTP 下载 MP3 → MP3 解码 → I²S 输出到 MAX98357A 播放 |
-| 4 | 播放列表 | 本地 HTTP 文件播完自动切下一首，列表循环；本地服务不可用时才回退到公网 HTTP 直播流 |
+| 4 | 播放列表 | 本地 HTTP 文件播完自动切下一首，列表循环；AP_MODE=0 时本地服务不可用才回退到公网 HTTP 直播流 |
 | 5 | 本地优先 | 本地 HTTP 服务是**严格首选**：只要它可用就绝不播公网；回退期间每 30 s 回头探测，服务恢复即自动切回 |
-| 6 | 网络预检 | 拉流前逐级打印 DNS → TCP →（TLS）耗时与结论，失败时能明确指出卡在哪一步 |
-| 7 | 呼吸灯 | 板上 WS2812 约 3 s 周期呼吸，带 gamma 校正；颜色随状态变化 |
-| 8 | 运行遥测 | 每 3 s 打印 `src/track/running/sr/bps/ch/vol/heap`，无示波器也能判断是否真在解码、当前吃的哪个音源 |
+| 6 | 服务器自动发现 | AP 模式下枚举已接入站点的 IP 并逐个试连 8000 端口，无需写死 PC 地址 |
+| 7 | 网络预检 | 拉流前逐级打印 DNS → TCP →（TLS）耗时与结论，失败时能明确指出卡在哪一步 |
+| 8 | 呼吸灯 | 板上 WS2812 约 3 s 周期呼吸，带 gamma 校正；颜色随状态变化 |
+| 9 | 运行遥测 | 每 3 s 打印 `src/track/running/sr/bps/ch/vol/heap`，无示波器也能判断是否真在解码 |
 
 ### 1.1 呼吸灯状态色
 
@@ -65,56 +66,113 @@ ESP32-S3（N16R8）实验工程：**连接 Wi-Fi 并用 MAX98357A 播放网络�
 > **GPIO48 与 GPIO38**：`variants/esp32s3` 的默认值是 48，本板原理图也命中 `IO48`，故默认用 48。
 > 若烧录后**串口正常但灯不亮**，把 `platformio.ini` 里的 `-DPIN_RGB=38` 取消注释即可切换（部分 v1.1 版本用 38）。
 
-### 2.2 为什么不用校园网（关键坑）
+### 2.2 为什么板子自己开热点（关键坑）
 
-`nuaawifi-2.4g` **不是**真正的开放网络，它启用了 **Portal 网页认证**（华为 ME60 网关）。未认证时板子会拿到
-一个 3185 字节的登录页而不是音频流，串口里表现为：
+最初的设计是「板子连外部 Wi-Fi → 连 PC 上的 HTTP 服务」，实测三种组网全部失败，可按下面的证据链复现：
 
+| 组网 | 现象 | 根因 |
+| ---- | ---- | ---- |
+| A. 板子连 PC 移动热点 | PC 端热点起不来 | 本机 Intel AX201 驱动无法启动 SoftAP（`netsh wlan show drivers` → `Hosted network: No`，事件日志 `Netwtw12` 5010，WinRT `StartTetheringAsync` 返回 `WiFiDeviceOff`） |
+| B. 板子与 PC 同连 `nuaawifi-2.4g` | 板子出网正常（公网 TCP 7–18 ms），但访问 PC 的 8000 端口超时 | 校园网 AP 开了**客户端隔离**：pktmon 抓 TCP 8000 共 681 行，板子 IP 命中 **0 次**；ARP 表里 网关/PC/板子 三个 IP 共享同一 MAC（代理 ARP），PC ping 板子 100% 丢包 |
+| C. 走公网音频源 | 拿到 3185 字节登录页 | `nuaawifi-2.4g` 是 **Portal 网页认证**（华为 ME60）。未认证时板子被 302 到 `http://211.65.106.6/a79.htm?wlanuserip=...`，即登录页而不是音频流；该校还拦截嵌入式 TLS 握手（TCP 443 通，握手 12 s 超时） |
+
+**采用方案**：板子自己开 SoftAP（`esp32-audio` / `esp32audio`），PC 作为客户端连上来当音频服务器。
+
+- AP 与它自己的客户端处于**同一个 BSS**，不受客户端隔离限制；
+- 不依赖校园网认证，也不需要外网；
+- 板子知道每个已接入站点的 IP（`esp_wifi_ap_get_sta_list_with_ip()`），逐个体试 8000 端口，
+  连得通的就是音频服务器 —— PC 地址由 DHCP 分配、随时可能变，因此固件里不写死。
+
+板子固定为 `192.168.4.1`，PC 连上后一般拿到 `192.168.4.2`。
+
+> **代价**：PC 连到这 个热点时会断开校园网（同时失去外网）。本地 HTTP 服务跑在本机回环/热点网卡上，
+> 断开外网不影响播放；只在需要重新下载示例曲目时才需要临时切回校园网。
+
+若确实要换回「板子连外部 SSID」（比如用手机热点），编译时覆盖宏即可，无需改代码：
+
+```ini
+build_flags =
+  -DAP_MODE=0
+  -DWIFI_SSID='"esp32-link"'
+  -DWIFI_PASS='"esp32test123"'
+  -DLOCAL_AUDIO_HOST='"192.168.137.1"'
 ```
-[audio] next URL: "http://211.65.106.6/a79.htm?wlanuserip=...&wlanacname=nuaa_jjl_me60_2&url=..."
-[audio] content-length: 3185
-[audio] The host has disconnected, reconnecting
-```
-
-PC 之所以能上网，是因为浏览器已经完成过 Portal 认证。板子没有浏览器，所以走不通。
-
-另外该校网络还会拦截嵌入式 TLS 握手（实测 TCP 443 可连，但握手 12 s 超时，
-`start_ssl_client: connect failed: -1`），所以 **HTTPS 音频源一律不可用**。
-
-**解决方案**：PC 开移动热点，板子连这个热点，出口由已认证的 PC 提供（ICS NAT）。
 
 ---
 
 ## 3. 运行方式（重要）
 
-### 3.1 开启 PC 移动热点
+### 3.1 连接板子热点并启动本地 HTTP 音频服务
 
-```powershell
-# 开启（SSID=esp32-link，密码=esp32test123），并显示热点网关地址
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\hotspot.ps1 -Action on
+1. **烧录固件**（板子会自动开热点）：
 
-# 查询状态
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\hotspot.ps1 -Action status
+   ```powershell
+   scripts\flash-utf8.bat COM4
+   ```
 
-# 关闭
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\hotspot.ps1 -Action off
-```
+2. **让 PC 连接 Wi-Fi `esp32-audio`**，密码 `esp32audio`。
 
-热点开启后系统会创建虚拟网卡 `本地连接* N`，IP 固定为 **192.168.137.1**（ICS 标准网段），
-板子会拿到 `192.168.137.x`。SSID 保持 ASCII，避免 ESP32 侧处理中文字符编码。
+   > **不要用「任务栏点一下」或 `netsh wlan add profile`**：本机这两条路都不通，原因见下表。
+   > 已验证可用的是 `scripts\wifi-connect.ps1`：
+   >
+   > ```powershell
+   > powershell -NoProfile -ExecutionPolicy Bypass -File scripts\wifi-connect.ps1 `
+   >   -Ssid esp32-audio -Password esp32audio
+   > # 成功输出：[wifi] 已连接 IP=192.168.4.2（耗时 1s）
+   > ```
+   >
+   > 断开板子热点、恢复原来的校园网自动连接：
+   >
+   > ```powershell
+   > powershell -NoProfile -ExecutionPolicy Bypass -File scripts\wifi-connect.ps1 -Restore
+   > ```
+   >
+   > 为什么不能直接点任务栏，或者用 `netsh wlan add profile`：
+   >
+   > | 试过的做法 | 结果 |
+   > | ---------- | ---- |
+   > | `netsh wlan add profile filename=...` | 对**任何**文件都报 `An attempt was made to load a program with an incorrect format.`（`ERROR_BAD_FORMAT`） |
+   > | 原样重导入 `netsh wlan export profile` 的产物 | 能解析，只报「profile 已存在」 |
+   > | 把导出文件改一个字符再导入 | 又回到 `ERROR_BAD_FORMAT` |
+   > | 直接 P/Invoke `WlanSetProfile` | 恒返回 `0x53A`，连合法 XML 也失败 |
+   >
+   > 结论：`wlansvc` 的**配置文件写入路径**被安全软件（本机为 360）拦截，与位数、编码、XML 内容无关。
+   > 脚本改走 **临时配置文件**（`wlan_connection_mode_temporary_profile`）：profile XML 只在内存里用一次、
+   > 不落盘，完全绕开被拦截的写入路径，实测可连、可长时间保持。
+   >
+   > **自动重连抢占**：Windows 会周期性扫描并把连接抢回「自动连接」的已保存网络，
+   > 表现为连上板子热点后 20~30 s 又掉回校园网。`wifi-connect.ps1` 生成的临时 profile 用
+   > `<connectionMode>auto</connectionMode>`，实测可稳定保持 70 s 以上不再被抢。
+   > 若仍被抢，加 `-Hold` 临时把其它配置改成手动（原状记在 `%TEMP%\esp32-wifi-auto-state.json`），
+   > 用完执行 `-Restore` 复原。
 
-### 3.2 启动本地 HTTP 音频服务
+3. **启动本地 HTTP 音频服务**（mp3 放在仓库 `audio/` 目录）：
 
-板子首选从 PC 下载 MP3 文件。mp3 放在仓库 `audio/` 目录：
+   ```powershell
+   # 默认监听 0.0.0.0:8000，服务 audio/ 目录
+   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\serve-audio.ps1
+   ```
 
-```powershell
-# 默认监听 0.0.0.0:8000，服务 audio/ 目录
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts\serve-audio.ps1
-```
+固件不写死 PC 地址：启动时和每次起播前都会枚举已接入站点的 IP，逐个试连 8000 端口，
+串口会打印 `[ap] 探测 192.168.4.x:8000 -> OK`。`audio/*.mp3` 不入库（体积大），
+脚本发现缺失会自动下载 3 首免版权示例曲目。换成自己的音乐时，把文件放进 `audio/`
+并同步修改 `src/main.cpp` 里的 `kTrackPaths`。
 
-固件默认播放 `http://192.168.137.1:8000/song{1,2,3}.mp3`。
-`audio/*.mp3` 不入库（体积大），脚本发现缺失会自动下载 3 首免版权示例曲目。
-换成自己的音乐时，把文件放进 `audio/` 并同步修改 `src/main.cpp` 里的 `kPlaylist`。
+> **关掉 Windows 防火墙对 8000 的拦截**。曾实测「规则已存在但仍然不通」，最后定位是客户端隔离
+> 而非防火墙；换到 AP 方案后若仍不通，先确认这条入站规则：
+>
+> ```powershell
+> New-NetFirewallRule -DisplayName "ESP32 audio 8000" -Direction Inbound -Protocol TCP `
+>   -LocalPort 8000 -Action Allow -Profile Any
+> ```
+>
+> 单独调试服务端（不经过 ps1 包装）：
+>
+> ```powershell
+> python scripts\serve_audio.py --root audio --port 8000 --bind 0.0.0.0 --verbose
+> curl.exe -I http://127.0.0.1:8000/song1.mp3          # 应看到 Accept-Ranges: bytes
+> curl.exe -D - -o NUL -H "Range: bytes=0-1" http://127.0.0.1:8000/song1.mp3   # 应 206
+> ```
 
 服务实现是 [scripts/serve_audio.py](scripts/serve_audio.py)，没有直接用 `python -m http.server`，原因是：
 
@@ -125,29 +183,19 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\serve-audio.ps1
 | 断点续传 | 不返回 `Accept-Ranges`，也不处理 `Range` | 返回 `Accept-Ranges: bytes`，支持 `bytes=a-b` / `bytes=a-` / `bytes=-N`（206 + `Content-Range`） |
 | 缓存 | 无 `Last-Modified` 协商 | 支持 `If-Modified-Since` → 304 |
 
-> 需要允许防火墙入站 TCP 8000。热点网段属于专用网络，通常首次监听时系统会弹窗询问，选「允许」即可。
-> 若板子连不上 8000，先关掉 Windows 防火墙做一次对照测试。
->
-> 单独调试服务端（不经过 ps1 包装）：
->
-> ```powershell
-> python scripts\serve_audio.py --root audio --port 8000 --bind 0.0.0.0 --verbose
-> curl.exe -I http://127.0.0.1:8000/song1.mp3          # 应看到 Accept-Ranges: bytes
-> curl.exe -D - -o NUL -H "Range: bytes=0-1" http://127.0.0.1:8000/song1.mp3   # 应 206
-> ```
-
-### 3.3 本地优先与回退
+### 3.2 本地优先与回退
 
 **本地 HTTP 服务是严格首选音源。** 判断顺序：
 
-1. 正常状态：每首都先试本地 `kPlaylist`；成功就播放，**绝不回退公网**。
-2. 本地失败：记一次连续失败，本轮改试公网直播流，进入「回退状态」。
+1. 正常状态：每首都先试本地播放列表；成功就播放，**绝不回退公网**。
+2. 本地失败：记一次连续失败。`AP_MODE=1`（默认）时板子没有外网出口，直接交给上层每 5 s 重试，
+   不浪费 30 s 去试公网流；`AP_MODE=0` 时本轮改试公网直播流，进入「回退状态」。
 3. 回退状态：之后每 `kLocalRetryMs`（30 s）回头探测一次本地服务；
    - 播放中探测成功 → `stopSong()` 后立刻切回本地曲目（串口打 `检测到本地 HTTP 服务已就绪，切回本地`）；
    - 切歌时探测成功 → 直接播本地（串口打 `本地 HTTP 服务已恢复，切回本地音源`）。
 4. 公网也失败 → 复位回退状态，下一轮重新走完整的「本地优先」判断。
 
-回退目标是公网纯 HTTP 直播流（Icecast，80 端口，不涉及 TLS）：
+`AP_MODE=0` 时回退目标是公网纯 HTTP 直播流（Icecast，80 端口，不涉及 TLS）：
 
 - `http://icecast.omroep.nl/radio4-bb-mp3`（古典）
 - `http://icecast.omroep.nl/radio2-bb-mp3`（流行）
@@ -155,6 +203,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\serve-audio.ps1
 
 直播流没有固定长度，且服务端常用 `Connection: close`，长时间播放会出现周期性
 `slow stream` / `Stream lost -> reconnect`，这是正常现象，库会自动重连。
+
+### 3.3 编译期可覆盖的宏
+
+| 宏 | 默认值 | 说明 |
+| -- | ------ | ---- |
+| `AP_MODE` | `1` | `1`=板子开热点；`0`=板子连外部 SSID |
+| `AP_SSID` / `AP_PASS` | `esp32-audio` / `esp32audio` | 热点名/密码（WPA2 密码至少 8 位） |
+| `WIFI_SSID` / `WIFI_PASS` | `nuaawifi-2.4g` / 空 | 仅 `AP_MODE=0` 使用 |
+| `LOCAL_AUDIO_HOST` | `192.168.4.2` | 仅作初值，运行时由自动发现覆盖 |
+| `LOCAL_AUDIO_PORT` | `8000` | 本地 HTTP 服务端口 |
+| `PIN_RGB` | `48` | 板载 WS2812 数据脚 |
 
 ---
 
@@ -280,15 +339,15 @@ pio run -t clean
 | C1 | `pio run` 成功，无 error（实测 Flash 31.5%、RAM 18.4%） |
 | C2 | `pio run -t upload` 成功，串口出现 `Hash of data verified` |
 | C3 | 自检行显示 `chip ESP32-S3 rev 2, flash 16 MB, psram 8 MB` |
-| C4 | Wi-Fi 连上热点：`IP=192.168.137.x GW=192.168.137.1` |
-| C5 | 网络预检三步全绿：`DNS 解析` → `TCP 成功` → 拉流 `connecttohost -> OK` |
+| C4 | 板子热点就绪：`[ap] 就绪 IP=192.168.4.1 掩码=255.255.255.0`，PC 连上后出现 `[ap] 已连接客户端 1 个` |
+| C5 | 服务器自动发现命中：`[ap] 探测 192.168.4.x:8000 -> OK` + `[src] 已选音频服务器 http://192.168.4.x:8000` |
 | C6 | 串口出现解码器信息：`MPEG-1 Layer III`、`SampleRate (Hz)`、`Channels: 2`、`stream ready` |
 | C7 | 每 3 s 的 `[stat]` 稳定显示 `running=1`，且 **喇叭实际出声** |
-| C8 | 遥测行 `src=local`，说明音源来自 PC 本地 HTTP 服务（未在吃公网兜底） |
+| C8 | 遥测行 `src=local`，说明音源来自 PC 本地 HTTP 服务 |
 | C9 | 一首播完后 `本曲结束，切下一首`，自动播放列表中下一首 |
 | C10 | WS2812 以约 3 s 周期平滑呼吸，颜色随状态变化（蓝→绿→青） |
 | C11 | 连续运行 ≥ 5 min 无复位、无 `Guru Meditation` |
-| C12 | 关掉本地服务再重开：串口先出现 `本地 HTTP 服务不可用`、`src=fallback`，30 s 内恢复 `检测到本地 HTTP 服务已就绪，切回本地` 并回到 `src=local` |
+| C12 | 关掉本地服务再重开：串口先出现 `本地 HTTP 服务不可用（连续 N 首）` 与 `running=0`，服务恢复后 5 s 内出现 `[ap] 探测 ... -> OK` 并回到 `src=local running=1`（`AP_MODE=0` 时走 `src=fallback` 分支，30 s 内切回） |
 
 ---
 
@@ -305,14 +364,17 @@ pio run -t clean
 | 烧录时长时间无输出、最后报 `Could not open COMx` | 端口不存在或板子已从 USB 掉线，esptool 会长时间重试（实测卡 53 分钟）。用 `scripts\flash-utf8.bat`，端口缺失时 1 秒退出；先确认 `GetPortNames()` 里有该端口 |
 | 串口有输出、灯不亮 | WS2812 可能接 GPIO38，取消 `-DPIN_RGB=38` 注释后重新编译 |
 | 呼吸灯与串口日志一起卡住 | `connecttohost()` 阻塞在 `setup()` 里导致 `Audio::loop()` 不执行；必须把音频放进独立任务（见 1.2 节） |
-| `[audio] next URL: .../a79.htm?wlanuserip=...` | 连的是校园 Portal 网络，板子拿到的是登录页；改用 PC 移动热点（见 2.2 节） |
+| `[audio] next URL: .../a79.htm?wlanuserip=...` | 板子连了校园 Portal 网络，拿到的是登录页；改用默认的 `AP_MODE=1` 板子自建热点（见 2.2 节） |
 | `[net] TLS 失败（12000 ms）` | 校园网拦截嵌入式 TLS 握手；换纯 HTTP 源（80 端口） |
 | `[net] TCP 失败 ... Host is unreachable` | 热点刚连上时 DNS/路由未就绪，等几秒会自动重试 |
 | `[audio] slow stream` / `Stream lost -> reconnect` | 直播流无固定长度且服务端 `Connection: close`，库会自动重连；用本地文件源可避免 |
-| 遥测行显示 `src=fallback` 但本地服务是开着的 | 板子没连上 `192.168.137.1:8000`。先 `curl.exe -I http://127.0.0.1:8000/song1.mp3` 确认服务在；再 `hotspot.ps1 -Action status` 确认热点；最后查防火墙入站 8000。服务恢复后 30 s 内会自动回到 `src=local` |
+| 遥测行 `running=1` 但到处都连不上 8000 | 板子没连上 PC 的 8000 端口。先 `curl.exe -I http://127.0.0.1:8000/song1.mp3` 确认服务在；再确认 PC 的 Wi-Fi 已切到 `esp32-audio`；最后查防火墙入站 8000。服务恢复后 5 s 内会自动重新发现 |
 | 日志反复出现 `本地 HTTP 服务不可用（连续 N 首）` 且 N 一直涨 | 服务端确实没起或端口不一致；用 `--verbose` 单独跑 `serve_audio.py` 看是否有请求进来 |
+| `[ap] 尚无客户端连接` 一直刷 | PC 还没连上热点 `esp32-audio`，或连的是校园网。切到板子热点即可 |
+| 连上 `esp32-audio` 后 20~30 s 又被拉回校园网 | Windows 周期性扫描并抢占「自动连接」的已保存网络。用 `scripts\wifi-connect.ps1`（临时 profile 为 `connectionMode=auto`，实测可稳定保持）；仍被抢时加 `-Hold`，用完 `-Restore` |
+| `netsh wlan add profile` 报 `An attempt was made to load a program with an incorrect format.` | `wlansvc` 的配置文件写入路径被安全软件拦截（本机为 360），与编码/位数无关；改用 `scripts\wifi-connect.ps1` 的临时配置文件 |
 | 启动 `scripts\*.ps1` 报 `Unexpected token` / `The string is missing the terminator` | PowerShell 5.1 按 GBK 读取无 BOM 的脚本，中文注释被打乱。保存时必须带 UTF-8 BOM（本仓库脚本已带） |
-| 本地服务 `curl` 通但板子连不上 | 防火墙拦入站 8000；或热点未开导致 `192.168.137.1` 不存在。先 `hotspot.ps1 -Action status` 确认 |
+| 本地服务 `curl` 通但板子连不上 | 防火墙拦入站 8000；或 PC 没连到板子热点导致不在 `192.168.4.0/24`。先看串口有没有 `[ap] 已连接客户端 1 个` |
 | 串口无任何输出 | 确认用的是**板上 USB 转串口**那个 USB-C 口；确认监视器波特率 115200；先关闭其它占用该 COM 口的程序 |
 | 上传失败 `Could not open COM4, the port is busy` | 串口监视器占用同一端口，先关掉再烧录 |
 | 上传握手失败 | 把 `upload_speed` 从 921600 降到 460800 或 115200 |
@@ -328,9 +390,11 @@ esp32_proj/
 ├─ src/main.cpp            # 全部逻辑（自检 + Wi-Fi + 网络预检 + 音频播放 + 呼吸灯）
 ├─ audio/                  # 本地 HTTP 音频服务提供出去的 mp3（song1~3）
 ├─ scripts/
-│  ├─ hotspot.ps1          # 开启/查询/关闭 PC 移动热点（板子的上网出口）
+│  ├─ hotspot.ps1          # 备用：开启/查询/关闭 PC 移动热点（仅 AP_MODE=0 且用热点出口时需要）
 │  ├─ serve-audio.ps1      # 启动本地 HTTP 音频服务（板子首选音频源）
 │  ├─ serve_audio.py       # 上述服务实现：多线程 + HTTP/1.1 + Range/Accept-Ranges
+│  ├─ wifi-connect.ps1     # 连接板子热点（走 wlanapi 临时配置文件，绕开被拦截的 netsh 写入）
+│  ├─ wait-flash.ps1       # 等串口出现 -> 自动烧录 -> 抓串口日志
 │  ├─ build-utf8.bat       # 编译（绕开中文路径 + GBK 编码问题）
 │  └─ flash-utf8.bat       # 编译 + 烧录（带端口预检）
 ├─ README.md               # 本文件

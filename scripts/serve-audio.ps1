@@ -63,9 +63,13 @@ if (-not $listener) {
 $python = 'C:\.platformio\penv\Scripts\python.exe'
 if (-not (Test-Path $python)) { $python = 'python' }
 
+$server = Join-Path $PSScriptRoot 'serve_audio.py'
+if (-not (Test-Path $server)) { throw "找不到服务实现: $server" }
+
 Write-Host "服务目录: $Root"
 Write-Host "监听地址: http://${bindIp}:$Port/  (Ctrl+C 停止)"
 Write-Host '按端口需要允许防火墙入站；热点网段首次监听时系统可能弹窗询问。'
 
-# 用模块方式启动，避免依赖脚本文件；--bind 0.0.0.0 同时覆盖回环与热点网卡
-& $python -m http.server $Port --bind 0.0.0.0 --directory $Root
+$env:PYTHONUTF8 = '1'
+# ThreadingHTTPServer + HTTP/1.1 + Range 支持，见 serve_audio.py 头部说明
+& $python $server --root $Root --port $Port --bind 0.0.0.0 --verbose

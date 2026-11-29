@@ -13,10 +13,11 @@ ESP32-S3（N16R8）实验工程：**连接 Wi-Fi 并用 MAX98357A 播放网络�
 | 1 | 开机自检 | 打印芯片型号、Flash、PSRAM，一眼确认板型配置是否正确 |
 | 2 | Wi-Fi 连接 | 连接 PC 的移动热点（见第 3 节「为什么不用校园网」） |
 | 3 | 网络音乐播放 | HTTP 下载 MP3 → MP3 解码 → I²S 输出到 MAX98357A 播放 |
-| 4 | 播放列表 | 本地 HTTP 文件播完自动切下一首，列表循环；本地不可用时回退到公网 HTTP 直播流 |
-| 5 | 网络预检 | 拉流前逐级打印 DNS → TCP →（TLS）耗时与结论，失败时能明确指出卡在哪一步 |
-| 6 | 呼吸灯 | 板上 WS2812 约 3 s 周期呼吸，带 gamma 校正；颜色随状态变化 |
-| 7 | 运行遥测 | 每 3 s 打印 `running/sr/bps/ch/vol/heap`，无示波器也能判断是否真在解码 |
+| 4 | 播放列表 | 本地 HTTP 文件播完自动切下一首，列表循环；本地服务不可用时才回退到公网 HTTP 直播流 |
+| 5 | 本地优先 | 本地 HTTP 服务是**严格首选**：只要它可用就绝不播公网；回退期间每 30 s 回头探测，服务恢复即自动切回 |
+| 6 | 网络预检 | 拉流前逐级打印 DNS → TCP →（TLS）耗时与结论，失败时能明确指出卡在哪一步 |
+| 7 | 呼吸灯 | 板上 WS2812 约 3 s 周期呼吸，带 gamma 校正；颜色随状态变化 |
+| 8 | 运行遥测 | 每 3 s 打印 `src/track/running/sr/bps/ch/vol/heap`，无示波器也能判断是否真在解码、当前吃的哪个音源 |
 
 ### 1.1 呼吸灯状态色
 
@@ -115,12 +116,38 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts\serve-audio.ps1
 `audio/*.mp3` 不入库（体积大），脚本发现缺失会自动下载 3 首免版权示例曲目。
 换成自己的音乐时，把文件放进 `audio/` 并同步修改 `src/main.cpp` 里的 `kPlaylist`。
 
+服务实现是 [scripts/serve_audio.py](scripts/serve_audio.py)，没有直接用 `python -m http.server`，原因是：
+
+| 问题 | `http.server` | 本工程 |
+| ---- | ------------- | ------ |
+| 并发 | 单线程，ESP32 占住连接时其它请求被阻塞 | `ThreadingHTTPServer`，多客户端并发 |
+| 协议 | 默认 HTTP/1.0 + `Connection: close`，音频库会周期性重连并打 `slow stream` | HTTP/1.1 长连接 |
+| 断点续传 | 不返回 `Accept-Ranges`，也不处理 `Range` | 返回 `Accept-Ranges: bytes`，支持 `bytes=a-b` / `bytes=a-` / `bytes=-N`（206 + `Content-Range`） |
+| 缓存 | 无 `Last-Modified` 协商 | 支持 `If-Modified-Since` → 304 |
+
 > 需要允许防火墙入站 TCP 8000。热点网段属于专用网络，通常首次监听时系统会弹窗询问，选「允许」即可。
 > 若板子连不上 8000，先关掉 Windows 防火墙做一次对照测试。
+>
+> 单独调试服务端（不经过 ps1 包装）：
+>
+> ```powershell
+> python scripts\serve_audio.py --root audio --port 8000 --bind 0.0.0.0 --verbose
+> curl.exe -I http://127.0.0.1:8000/song1.mp3          # 应看到 Accept-Ranges: bytes
+> curl.exe -D - -o NUL -H "Range: bytes=0-1" http://127.0.0.1:8000/song1.mp3   # 应 206
+> ```
 
-### 3.3 本地不可用时的回退
+### 3.3 本地优先与回退
 
-若本地服务没起，固件会回退到公网纯 HTTP 直播流（Icecast，80 端口，不涉及 TLS）：
+**本地 HTTP 服务是严格首选音源。** 判断顺序：
+
+1. 正常状态：每首都先试本地 `kPlaylist`；成功就播放，**绝不回退公网**。
+2. 本地失败：记一次连续失败，本轮改试公网直播流，进入「回退状态」。
+3. 回退状态：之后每 `kLocalRetryMs`（30 s）回头探测一次本地服务；
+   - 播放中探测成功 → `stopSong()` 后立刻切回本地曲目（串口打 `检测到本地 HTTP 服务已就绪，切回本地`）；
+   - 切歌时探测成功 → 直接播本地（串口打 `本地 HTTP 服务已恢复，切回本地音源`）。
+4. 公网也失败 → 复位回退状态，下一轮重新走完整的「本地优先」判断。
+
+回退目标是公网纯 HTTP 直播流（Icecast，80 端口，不涉及 TLS）：
 
 - `http://icecast.omroep.nl/radio4-bb-mp3`（古典）
 - `http://icecast.omroep.nl/radio2-bb-mp3`（流行）
@@ -250,16 +277,18 @@ pio run -t clean
 
 | # | 判据 |
 | - | ---- |
-| C1 | `pio run` 成功，无 error（实测 Flash 31.5%、RAM 18.3%） |
+| C1 | `pio run` 成功，无 error（实测 Flash 31.5%、RAM 18.4%） |
 | C2 | `pio run -t upload` 成功，串口出现 `Hash of data verified` |
 | C3 | 自检行显示 `chip ESP32-S3 rev 2, flash 16 MB, psram 8 MB` |
 | C4 | Wi-Fi 连上热点：`IP=192.168.137.x GW=192.168.137.1` |
 | C5 | 网络预检三步全绿：`DNS 解析` → `TCP 成功` → 拉流 `connecttohost -> OK` |
 | C6 | 串口出现解码器信息：`MPEG-1 Layer III`、`SampleRate (Hz)`、`Channels: 2`、`stream ready` |
 | C7 | 每 3 s 的 `[stat]` 稳定显示 `running=1`，且 **喇叭实际出声** |
-| C8 | 一首播完后 `本曲结束，切下一首`，自动播放列表中下一首 |
-| C9 | WS2812 以约 3 s 周期平滑呼吸，颜色随状态变化（蓝→绿→青） |
-| C10 | 连续运行 ≥ 5 min 无复位、无 `Guru Meditation` |
+| C8 | 遥测行 `src=local`，说明音源来自 PC 本地 HTTP 服务（未在吃公网兜底） |
+| C9 | 一首播完后 `本曲结束，切下一首`，自动播放列表中下一首 |
+| C10 | WS2812 以约 3 s 周期平滑呼吸，颜色随状态变化（蓝→绿→青） |
+| C11 | 连续运行 ≥ 5 min 无复位、无 `Guru Meditation` |
+| C12 | 关掉本地服务再重开：串口先出现 `本地 HTTP 服务不可用`、`src=fallback`，30 s 内恢复 `检测到本地 HTTP 服务已就绪，切回本地` 并回到 `src=local` |
 
 ---
 
@@ -280,6 +309,8 @@ pio run -t clean
 | `[net] TLS 失败（12000 ms）` | 校园网拦截嵌入式 TLS 握手；换纯 HTTP 源（80 端口） |
 | `[net] TCP 失败 ... Host is unreachable` | 热点刚连上时 DNS/路由未就绪，等几秒会自动重试 |
 | `[audio] slow stream` / `Stream lost -> reconnect` | 直播流无固定长度且服务端 `Connection: close`，库会自动重连；用本地文件源可避免 |
+| 遥测行显示 `src=fallback` 但本地服务是开着的 | 板子没连上 `192.168.137.1:8000`。先 `curl.exe -I http://127.0.0.1:8000/song1.mp3` 确认服务在；再 `hotspot.ps1 -Action status` 确认热点；最后查防火墙入站 8000。服务恢复后 30 s 内会自动回到 `src=local` |
+| 日志反复出现 `本地 HTTP 服务不可用（连续 N 首）` 且 N 一直涨 | 服务端确实没起或端口不一致；用 `--verbose` 单独跑 `serve_audio.py` 看是否有请求进来 |
 | 启动 `scripts\*.ps1` 报 `Unexpected token` / `The string is missing the terminator` | PowerShell 5.1 按 GBK 读取无 BOM 的脚本，中文注释被打乱。保存时必须带 UTF-8 BOM（本仓库脚本已带） |
 | 本地服务 `curl` 通但板子连不上 | 防火墙拦入站 8000；或热点未开导致 `192.168.137.1` 不存在。先 `hotspot.ps1 -Action status` 确认 |
 | 串口无任何输出 | 确认用的是**板上 USB 转串口**那个 USB-C 口；确认监视器波特率 115200；先关闭其它占用该 COM 口的程序 |
@@ -299,6 +330,7 @@ esp32_proj/
 ├─ scripts/
 │  ├─ hotspot.ps1          # 开启/查询/关闭 PC 移动热点（板子的上网出口）
 │  ├─ serve-audio.ps1      # 启动本地 HTTP 音频服务（板子首选音频源）
+│  ├─ serve_audio.py       # 上述服务实现：多线程 + HTTP/1.1 + Range/Accept-Ranges
 │  ├─ build-utf8.bat       # 编译（绕开中文路径 + GBK 编码问题）
 │  └─ flash-utf8.bat       # 编译 + 烧录（带端口预检）
 ├─ README.md               # 本文件

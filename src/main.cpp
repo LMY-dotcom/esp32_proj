@@ -69,6 +69,13 @@ size_t g_trackIndex = 0;
 volatile bool g_eofPending = false;  // evt_eof 置位，由音频任务切下一首
 bool g_streaming = false;            // 当前是否已成功拉流
 
+// 本地 HTTP 服务是首选音源。只有在它整轮都不可用时才退到公网直播流，
+// 并且回退期间仍会定期回头重试本地，一旦 PC 端服务起来就切回去。
+constexpr uint32_t kLocalRetryMs = 30000;  // 回退期间重试本地服务的间隔
+bool g_usingFallback = false;              // 当前是否在用公网直播流
+uint32_t g_lastLocalTry = 0;               // 上次尝试本地服务的时刻
+size_t g_localFailStreak = 0;              // 本地服务连续失败曲目数（用于日志诊断）
+
 // 库在自己的上下文里调用本回调，所以只打印/置标志，不做耗时操作
 void onAudioInfo(Audio::msg_t m) {
   switch (m.e) {
@@ -195,6 +202,23 @@ bool netPrecheck(const char* url) {
   return true;
 }
 
+// 轻量探测：本地 HTTP 服务是否已就绪。只做一次 TCP 连接，不打断当前播放。
+bool probeLocal() {
+  char host[128];
+  uint16_t port = 0;
+  bool ssl = false;
+  splitUrl(kPlaylist[0], host, sizeof(host), port, ssl);
+
+  IPAddress ip;
+  if (!WiFi.hostByName(host, ip)) return false;
+
+  NetworkClient probe;
+  probe.setConnectionTimeout(1500);
+  const int fd = probe.connect(ip, port, 1500);
+  probe.stop();
+  return fd > 0;
+}
+
 // 尝试播放一个 URL；返回是否成功建立流
 bool tryPlay(const char* url) {
   Serial.printf("[play] %s\n", url);
@@ -211,16 +235,41 @@ bool tryPlay(const char* url) {
   return ok;
 }
 
-// 开始播放指定曲目：先试本地 HTTP 文件，失败再试公网 HTTP 直播流
+// 开始播放指定曲目。本地 HTTP 服务为严格首选：
+//   本地可用 -> 播本地文件，绝不退到公网；
+//   本地整轮不可用 -> 退到公网直播流，并每 kLocalRetryMs 回头重试本地。
 bool startTrack(size_t idx) {
   g_trackIndex = idx % kPlaylistLen;
   g_eofPending = false;
   Serial.printf("[play] %u/%u\n", static_cast<unsigned>(g_trackIndex + 1),
                 static_cast<unsigned>(kPlaylistLen));
 
-  if (tryPlay(kPlaylist[g_trackIndex])) return true;
-  Serial.println("[play] 本地 HTTP 文件失败，尝试公网 HTTP 直播流");
-  return tryPlay(kFallbackPlaylist[g_trackIndex % kFallbackLen]);
+  // 回退状态下，只有到了重试时刻才回头试本地，避免每首都先卡一次预检
+  const bool retryLocalNow =
+      !g_usingFallback || (millis() - g_lastLocalTry >= kLocalRetryMs);
+
+  if (retryLocalNow) {
+    g_lastLocalTry = millis();
+    if (tryPlay(kPlaylist[g_trackIndex])) {
+      if (g_usingFallback) {
+        Serial.println("[play] 本地 HTTP 服务已恢复，切回本地音源");
+      }
+      g_usingFallback = false;
+      g_localFailStreak = 0;
+      return true;
+    }
+    ++g_localFailStreak;
+    Serial.printf("[play] 本地 HTTP 服务不可用（连续 %u 首），改用公网直播流\n",
+                  static_cast<unsigned>(g_localFailStreak));
+    g_usingFallback = true;
+  }
+
+  if (tryPlay(kFallbackPlaylist[g_trackIndex % kFallbackLen])) return true;
+
+  // 回退也失败：把状态复位，让下一轮重新走「本地优先」的完整判断
+  g_usingFallback = false;
+  g_lastLocalTry = 0;
+  return false;
 }
 
 void audioTask(void*) {
@@ -238,6 +287,20 @@ void audioTask(void*) {
         vTaskDelay(pdMS_TO_TICKS(5000));  // 失败后停 5 s 再试下一首
       }
       continue;
+    }
+
+    // 回退期间主动探测本地服务：一旦 PC 端起来，立刻切回首选音源
+    if (g_usingFallback && millis() - g_lastLocalTry >= kLocalRetryMs) {
+      g_lastLocalTry = millis();
+      if (probeLocal()) {
+        Serial.println("[play] 检测到本地 HTTP 服务已就绪，切回本地");
+        audio.stopSong();
+        g_streaming = false;
+        g_usingFallback = false;
+        g_localFailStreak = 0;
+        g_eofPending = false;  // stopSong() 可能触发 evt_eof，别让它当作正常切歌
+        continue;
+      }
     }
 
     audio.loop();  // 派发 info 事件、推进 HTTP/播放列表状态机
@@ -329,9 +392,12 @@ void loop() {
   const uint32_t now = millis();
   if (now - lastStatus >= 3000) {
     lastStatus = now;
-    Serial.printf("[stat] running=%d sr=%u bps=%u ch=%u vol=%u heap=%u\n",
-                  audio.isRunning() ? 1 : 0, audio.getSampleRate(), audio.getBitsPerSample(),
-                  audio.getChannels(), audio.getVolume(), ESP.getFreeHeap());
+    Serial.printf("[stat] src=%s track=%u/%u running=%d sr=%u bps=%u ch=%u vol=%u heap=%u\n",
+                  g_usingFallback ? "fallback" : "local",
+                  static_cast<unsigned>(g_trackIndex + 1),
+                  static_cast<unsigned>(kPlaylistLen), audio.isRunning() ? 1 : 0,
+                  audio.getSampleRate(), audio.getBitsPerSample(), audio.getChannels(),
+                  audio.getVolume(), ESP.getFreeHeap());
   }
 
   // 播放过程中掉线就重连
